@@ -435,11 +435,6 @@ async function boot() {
   window.__game = game;
   window.__debug = { scene, world, bloom, renderer, composer, effects, player, get pixelRatio() { return pixelRatio; }, fpsWindow,
     lockResolution(r) { fpsWindow.locked = true; setPixelRatio(r); },
-    manual(on) { renderer.setAnimationLoop(on ? null : frame); },
-    step(dt) { tick(dt); },
-    set input(v) { scriptedInput = v; },
-    set cinematic(v) { cinematic = v; },
-    set cameraRig(fn) { cameraRig = fn; },
     camera,
     start: startGame, hud };
   renderer.setAnimationLoop(frame);
@@ -487,11 +482,6 @@ backgroundTicker.onmessage = () => {
   net.tick(dt);
 };
 
-// Scripted input and fixed-step frames let the trailer capture drive the game frame by frame.
-let scriptedInput = null;
-let cinematic = false;
-let cameraRig = null;
-
 onQuestsChanged((quests) => hud.showQuests(quests));
 onQuestComplete((quest) => {
   sfx.questDone();
@@ -501,10 +491,10 @@ onQuestComplete((quest) => {
 });
 
 function tick(dt) {
-  setQuestsActive(state === 'playing' && !cinematic && !game.intro);
+  setQuestsActive(state === 'playing' && !game.intro);
   if (state !== 'paused') SHADER_TIME.value += dt;
   if (state === 'playing') {
-    game.update(dt, scriptedInput ?? readInput());
+    game.update(dt, readInput());
     if (net) {
       net.tick(dt);
       hud.setPlayers(game.players.map((p) => p.netId ?? 1).sort());
@@ -518,18 +508,10 @@ function tick(dt) {
     if (state === 'gameover') game.update(dt, { x: 0, y: 0 });
   }
   if (state !== 'paused') effects.update(dt, 0);
-  game.status.group.visible = !cinematic && (state === 'playing' || state === 'paused') && player.alive && !game.intro;
+  game.status.group.visible = (state === 'playing' || state === 'paused') && player.alive && !game.intro;
   const shake = state === 'paused' ? 0 : effects.shake;
   camera.position.x = game.cam.x + (Math.random() - 0.5) * shake * 0.5;
   camera.position.y = game.cam.y + (Math.random() - 0.5) * shake * 0.5;
-  if (cameraRig) {
-    cameraRig(camera, shake);
-  } else if (camera.position.z !== CAMERA_Z || camera.fov !== CAMERA_FOV || camera.quaternion.w !== 1) {
-    camera.position.z = CAMERA_Z;
-    camera.quaternion.identity();
-    camera.fov = CAMERA_FOV;
-    camera.updateProjectionMatrix();
-  }
   world.calm = !(state === 'playing' && game.inCombat);
   if (state !== 'paused') world.update(dt, camera, player.alive ? player.group.position : null, player.alive ? player : null);
   setAmbience(dt, state === 'playing' && {
