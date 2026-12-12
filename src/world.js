@@ -298,12 +298,12 @@ function makeBackdrop() {
   const mat = new THREE.ShaderMaterial({
     depthTest: false,
     depthWrite: false,
-    uniforms: { uShift: { value: 0 }, uDark: { value: 0 }, uLine: { value: 2 }, uPolar: { value: 0 } },
+    uniforms: { uShift: { value: 0 }, uDark: { value: 0 }, uLine: { value: 2 }, uAspect: { value: 1 }, uPolar: { value: 0 } },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
       void main() { vUv = uv; gl_Position = vec4( position.xy, 0.9999, 1.0 ); }`,
     fragmentShader: /* glsl */ `
-      uniform float uShift, uDark, uLine, uPolar;
+      uniform float uShift, uDark, uLine, uAspect, uPolar;
       varying vec2 vUv;
       ${WATER_GRADIENT_GLSL}
       void main() {
@@ -311,9 +311,11 @@ function makeBackdrop() {
         float h = vUv.y - uLine;
         vec3 sky = mix( vec3( 0.62, 0.86, 0.95 ), vec3( 0.16, 0.48, 0.86 ), smoothstep( 0.0, 0.35, h ) );
         sky += vec3( 1.0, 0.9, 0.7 ) * 0.25 * smoothstep( 0.25, 0.0, length( vec2( ( vUv.x - 0.7 ) * 1.6, h - 0.2 ) ) );
-        // Over the poles a low, heavy snow sky: bright whiteout at the horizon, leaden grey above.
-        vec3 storm = mix( vec3( 0.74, 0.79, 0.84 ), vec3( 0.3, 0.35, 0.42 ), smoothstep( 0.0, 0.3, h ) );
-        sky = mix( sky, storm, uPolar );
+        // A low sun to the left, aligned with the shafts slanting down through the pack.
+        vec3 clearSky = mix( vec3(0.48, 0.73, 0.88), vec3(0.085, 0.4, 0.79), smoothstep(0.0, 0.46, h) );
+        float d = length(vec2((vUv.x - 0.28) * uAspect, h - 0.235));
+        clearSky += vec3(1.0, 0.91, 0.71) * (0.3 * exp(-10.0 * d) + 1.18 * (1.0 - smoothstep(0.032, 0.036, d)));
+        sky = mix(sky, clearSky, uPolar);
         gl_FragColor = vec4( h > 0.0 ? sky : sea, 1.0 );
       }`,
   });
@@ -624,7 +626,7 @@ function makeSeabedMaterial(uniforms) {
         #endif
         // Two drifting layers of caustics at different scales, so the sunlit floor ripples with light.
         // Daylight filtered through the polar ice ripples more softly.
-        float fadeC = smoothstep( -90.0, -4.0, vSeaWorld.z ) * smoothstep( -32.0, -6.0, vSeaWorld.y ) * ( 1.0 - 0.55 * vPolar );
+        float fadeC = smoothstep( -90.0, -4.0, vSeaWorld.z ) * smoothstep( -32.0, -6.0, vSeaWorld.y ) * ( 1.0 - 0.18 * vPolar );
         if ( fadeC > 0.0 ) {
         vec2 cA = vSeaWorld.xz * vec2( 0.42, 0.3 ) + vec2( uTime * 0.05, uTime * 0.03 );
         cA += 0.45 * vec2( sin( cA.y * 1.9 + uTime * 0.6 ), cos( cA.x * 1.6 - uTime * 0.5 ) );
@@ -2497,6 +2499,7 @@ export class World {
     bu.uLine.value = 0.5 + 0.5 * (SURFACE_Y - cy) / (Math.max(camera.position.z, 2) * TAN_HALF_FOV);
     this.scene.fog.color.setRGB(shift, this.dark, this.polar.cold);
     bu.uPolar.value = this.polar.cold;
+    bu.uAspect.value = this.aspect;
     // The play area sits about 20 units from the camera; fog starts behind it so darkness in the depths comes from
     // missing light, and whatever a lamp hits still shows.
     this.scene.fog.near = THREE.MathUtils.lerp(20, 19, this.dark);

@@ -67,6 +67,15 @@ export function biomeOf(index) {
   return biome;
 }
 
+// First polar shelf in the chosen direction, for local playtests.
+export function poleCenter(kind) {
+  const dir = kind === 'north' ? 1 : -1;
+  let index = dir;
+  while (biomeOf(index) !== kind) index += dir;
+  const { start, end } = shelf(index);
+  return (start + end) / 2;
+}
+
 // The shelf at or nearest to x, and whether x lies on it.
 function shelfNear(x) {
   let s = startShelf();
@@ -186,6 +195,10 @@ function iceMat() {
 // Bergs in the sub's lane and ones far behind it.
 const LANE_Z = 0;
 const BACK_Z = [-70, -24];
+// Keep the whole background behind the swimmers, even where an ice wall bulges out.
+const ICE_FRONT_Z = -12;
+const SWIM_LIMIT_Z = ICE_FRONT_Z + 1.6;
+const SWIM_Z = [-8.5, -4];
 
 // The ice over one polar shelf: where every berg floats and how big it is, the animals on top, and, for bergs in
 // the sub's lane, the height of the ice's underside along the lane.
@@ -227,6 +240,7 @@ function* layoutIce(s, ice) {
       b.draft = Math.min(b.draft, b.width * 0.9);
     }
     if (b.right > limit) return null;
+    if (!b.lane) b.z = Math.min(b.z, ICE_FRONT_Z - b.geometry.boundingBox.max.z);
     bergs.push(b);
     return b.right;
   };
@@ -312,11 +326,12 @@ function* layoutIce(s, ice) {
     f.half = Math.max(-box.min.x, box.max.x);
     const x0 = -f.half - 1;
     f.slice = { x0, ...sliceAlong(f.geometry, 0, x0, SLICE_STEP, Math.ceil((f.half * 2 + 2) / SLICE_STEP) + 1) };
-    // The floe drifts when rammed, but only as far as the bergs either side of it.
+    // Leave room to drift when rammed, even on a shelf with no flanking bergs.
+    // These limits are for the outer edges of the floe, not its centre.
     const lane = bergs.filter((b) => b.lane);
     // Bergs drift a little when bumped, so it keeps a stride clear of them.
-    f.room = [Math.max(-Infinity, ...lane.filter((b) => b.right <= f.x).map((b) => b.right)) + 1.2,
-      Math.min(Infinity, ...lane.filter((b) => b.left >= f.x).map((b) => b.left)) - 1.2];
+    f.room = [Math.max(f.x - f.half - 4.2, ...lane.filter((b) => b.right <= f.x).map((b) => b.right)) + 1.2,
+      Math.min(f.x + f.half + 4.2, ...lane.filter((b) => b.left >= f.x).map((b) => b.left)) - 1.2];
     const count = 5 + Math.floor(r() * 4);
     f.penguins = Array.from({ length: count }, () => ({ dx: (r() - 0.5) * f.width * 0.5, dz: (r() - 0.5) * f.depth * 0.35,
       yaw: (r() - 0.5) * 1.6 + (r() < 0.5 ? 0 : Math.PI), phase: r() * 6.3 }));
@@ -325,7 +340,7 @@ function* layoutIce(s, ice) {
   // Pack ice covers all the open sea between the bergs and floes, ragged at the pole's two ends.
   const blocked = (x, z, margin) => bergs.some((b) => x > b.left - margin - 1 && x < b.right + margin + 1
     && b.covers(x - b.x, z - b.z, margin + 1))
-    || floes.some((f) => x > f.room[0] - f.half - margin && x < f.room[1] + f.half + margin
+    || floes.some((f) => x > f.room[0] - margin && x < f.room[1] + margin
       && Math.abs(z) < f.depth / 2 + 1 + margin);
   const run = { start: from - 6, end: to + 6, home };
   const plates = [];
@@ -570,6 +585,136 @@ function makeAnimal(a) {
   return obj;
 }
 
+let caveMaterial;
+
+// A continuous sheet curls from the pack over the arches, down the back of each
+// chamber and forward into the seabed. The arches and their lining share a rim.
+// The whole wall sits behind the swimming lane. Only the floating ice above the sub is solid.
+function caveWall(ice) {
+  const { start, end, index } = ice.shelf;
+  const r = seeded(index * 139 + 91);
+  const north = ice.kind === 'north';
+  const span = end - start;
+  const count = Math.max(2, Math.round(span / (north ? 34 : 24)));
+  const widths = Array.from({ length: count }, () => 0.75 + r() * 0.5);
+  const scale = span / widths.reduce((a, b) => a + b);
+  const vertices = [], indices = [];
+  const vaultRows = 24;
+  const rows = vaultRows + 24;
+  let left = -span / 2;
+  for (const width of widths) {
+    const size = width * scale;
+    const steps = Math.ceil(size * 2);
+    const crown = (north ? 14 : 11) + r() * 6;
+    const skew = (r() - 0.5) * 0.55;
+    for (let i = 0; i <= steps; i++) {
+      if (i === 0 && vertices.length) continue;
+      const x = left + size * i / steps;
+      const u = 2 * i / steps - 1;
+      // Leave a solid buttress between vaults, with a foot that spreads into the seabed.
+      const arch = Math.pow(Math.max(0, 1 - (u / 0.86) ** 2), north ? 0.55 : 0.74);
+      const edge = THREE.MathUtils.smoothstep(Math.abs(x), span / 2 - 9, span / 2);
+      const opening = (crown + 13) * arch * (1 + skew * u) - 13;
+      const lip = opening + fbm(x * 0.22, index, 3) * 4;
+      const front = -15 + 6 * fbm(x * 0.09, index, 7) - 9 * edge;
+      for (let j = 0; j <= rows; j++) {
+        const t = Math.min(1, j / vaultRows);
+        const back = Math.max(0, j - vaultRows) / (rows - vaultRows);
+        // A steep fluted face rounds into a scalloped soffit.
+        const ceiling = lip + (SURFACE_Y - lip) * Math.pow(1 - t, 3.5) + 3 * t * t;
+        const y = THREE.MathUtils.lerp(ceiling, SHELF_Y - 9, back);
+        const z = front - 18 * t * t - 4 * (1 - t) ** 4
+          - 5 * Math.sin(Math.PI * back) + 13 * back ** 4;
+        const flute = fbm(x * 0.33, y * 0.075, z * 0.18, 3);
+        const fold = fbm(x * 0.1, y * 0.095, z * 0.11, 3);
+        const k = vertices.length / 3;
+        const foot = 1 - THREE.MathUtils.smoothstep(y, SHELF_Y, SHELF_Y + 9);
+        vertices.push(x + 1.8 * fold - 1.6 * foot * Math.sin(u * Math.PI), Math.min(SURFACE_Y - 0.12, y + t * (4 * fold + 2 * flute)),
+          Math.min(ICE_FRONT_Z, z + (4 + 5 * back) * fold + (2 + 3 * back) * flute + 2 * foot));
+        if (j && k > rows) {
+          const prev = k - rows - 1;
+          indices.push(prev - 1, prev, k, prev - 1, k, k - 1);
+        }
+      }
+    }
+    left += size;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  caveMaterial ??= iceMaterial({ name: 'ice_cave' });
+  const wall = new THREE.Mesh(geo, caveMaterial);
+  wall.position.x = (start + end) / 2;
+  return wall;
+}
+
+// Look up through the pack along a strip behind the swimmers. The gaps between
+// polygons transmit direct sunlight, while thin plates scatter a softer glow.
+function iceSunlight(ice) {
+  const { start, end } = ice.shelf;
+  const span = end - start;
+  const samples = 12;
+  const width = Math.ceil(span * samples);
+  const light = new Uint8Array(width).fill(255);
+  const z = ICE_FRONT_Z + 1;
+  for (const field of ice.fields) {
+    for (const { poly } of field.seeds) {
+      let left = Infinity, right = -Infinity;
+      for (let i = 0; i < poly.length; i++) {
+        const [x0, z0] = poly[i];
+        const [x1, z1] = poly[(i + 1) % poly.length];
+        if ((z0 < z) === (z1 < z)) continue;
+        const x = x0 + (x1 - x0) * (z - z0) / (z1 - z0);
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+      }
+      if (right > left && right > start) {
+        light.fill(32, Math.max(0, Math.round((left - start) * samples)), Math.round((right - start) * samples));
+      }
+    }
+  }
+  const mask = new THREE.DataTexture(light, width, 1, THREE.RedFormat);
+  mask.generateMipmaps = true;
+  mask.minFilter = THREE.LinearMipmapLinearFilter;
+  mask.magFilter = THREE.LinearFilter;
+  mask.needsUpdate = true;
+  const depth = SURFACE_Y - SHELF_Y + 2;
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { uMask: { value: mask }, uSpan: { value: span }, uTime: { value: 0 } },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      uniform sampler2D uMask;
+      uniform float uSpan, uTime;
+      void main() {
+        float depth = 1.0 - vUv.y;
+        float x = vUv.x * uSpan - depth * 8.9;
+        float wave = sin(x * 1.6 + uTime * 0.8) + sin(x * 3.1 - uTime * 0.55);
+        float u = (x + wave * depth * 0.1) / uSpan;
+        // The narrow cores diffuse into broader fans as they descend.
+        float core = textureLod(uMask, vec2(u, 0.5), 1.65 + depth * 2.45).r;
+        float haze = textureLod(uMask, vec2(u, 0.5), 4.0 + depth * 1.6).r;
+        float fade = smoothstep(0.0, 0.035, depth) * smoothstep(0.0, 0.22, vUv.y);
+        float edge = min(vUv.x, 1.0 - vUv.x) * uSpan;
+        float pack = smoothstep(32.0, 44.0, edge);
+        float band = smoothstep(-0.65, 0.75, sin(x * 0.46) + 0.55 * sin(x * 0.88));
+        float brightness = mix(0.055, (core * core * 0.47 + haze * 0.1) * (0.18 + 0.82 * band), pack);
+        brightness *= (1.0 + 0.16 * wave) * fade * exp(-1.2 * depth) * smoothstep(0.0, 24.0, edge);
+        gl_FragColor = vec4(vec3(0.75, 1.0, 0.97) * brightness, 1.0);
+      }`,
+  });
+  const rays = new THREE.Mesh(new THREE.PlaneGeometry(span, depth), mat);
+  rays.position.set((start + end) / 2, SURFACE_Y - depth / 2, z);
+  return rays;
+}
+
 // Built a little at a time, like the layout.
 function* buildIce(ice, scene) {
   const group = new THREE.Group();
@@ -608,8 +753,12 @@ function* buildIce(ice, scene) {
     floes.push(new Floe(f, group));
     yield;
   }
+  const wall = caveWall(ice);
+  yield;
+  const rays = iceSunlight(ice);
+  group.add(wall, rays);
   scene.add(group);
-  ice.built = { group, animals, fields, floes };
+  ice.built = { group, wall, rays, animals, fields, floes };
 }
 
 // Feet on the snow, following its rise and fall; a bear tips its body to the slope under it.
@@ -639,7 +788,6 @@ const PACK_DEPTH = [-140, 3.4];
 const PACK_NEAR = -24;
 const packFar = (z) => THREE.MathUtils.clamp((PACK_NEAR - z) / 60, 0, 1);
 const LANE_HALF = 2.7;
-const CHUNKS = 700;
 // The farthest out a chunk of the given size may float with all of it still behind the water's front edge.
 const chunkFront = (size) => WATERLINE_Z - 0.15 - size * 0.85;
 // The pack over a pole is built and drawn in pieces this wide, so pieces out of view are skipped.
@@ -722,7 +870,7 @@ function* packLayout(field, depth, blocked, out) {
     const big = 0.5 + fbm(x * 0.06, z * 0.06, 4.4);
     // Out of the lane, now and then a wide, flat plate.
     const wide = !lane && r() < 0.12 ? 2.4 + r() * 2.6 : 0;
-    const rad = (wide || (lane ? 0.3 + 1.3 * r() ** 2 : 0.3 + 3.4 * r() ** 3 * (0.4 + big))) * (1 + 4 * packFar(z));
+    const rad = (wide || (lane ? 0.55 + 1.55 * r() ** 1.6 : 0.3 + 3.4 * r() ** 3 * (0.4 + big))) * (1 + 4 * packFar(z));
     if (k % 100 === 0) yield;
     const room = (0.6 + r() * 0.25);
     let clash = false;
@@ -807,6 +955,125 @@ function brokenEdge(poly, r) {
   return out;
 }
 
+function plateOutline(poly) {
+  const cx = poly.reduce((a, p) => a + p[0], 0) / poly.length;
+  const cz = poly.reduce((a, p) => a + p[1], 0) / poly.length;
+  const corners = poly.map(([x, z]) => [((Math.atan2(z - cz, x - cx) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2),
+    Math.hypot(x - cx, z - cz)]).sort((a, b) => a[0] - b[0]);
+  const reach = Math.max(...corners.map((c) => c[1]));
+  return { cx, cz, corners, reach };
+}
+
+// A long split runs roughly along the hull. On broad plates, a second crack
+// branches from it on one side. Both sides of a cut inherit the same edge.
+function splitPlate(p, hitX) {
+  if (p.rad < 0.72) return [p.poly];
+  const a = (Math.random() - 0.5) * 1.15;
+  const nx = Math.sin(a), nz = Math.cos(a);
+  const x = p.x + THREE.MathUtils.clamp(hitX - p.x, -p.rad, p.rad) * 0.22;
+  const c = nx * x + nz * p.z * 0.8;
+  const halves = [clipPolygon(p.poly, nx, nz, c), clipPolygon(p.poly, -nx, -nz, -c)];
+  if (halves.some((poly) => poly.length < 3)) return [p.poly];
+  if (p.rad < 1.18) return halves;
+  const side = halves.splice(p.z > 0 ? 1 : 0, 1)[0];
+  const d = nz * x - nx * p.z * 0.8;
+  return [...halves, clipPolygon(side, nz, -nx, d), clipPolygon(side, -nz, nx, -d)]
+    .filter((poly) => poly.length >= 3);
+}
+
+// Project the actual tipped slab onto the three world axes and six diagonals.
+// This keeps the thin edges close together and lets one plate ride over another.
+const contactAxes = [
+  [1, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 1], [1, 0, -1],
+  [1, 1, 0], [1, -1, 0], [0, 1, 1], [0, 1, -1],
+].map(([x, y, z]) => new THREE.Vector3(x, y, z).normalize());
+
+function projectSlab(k) {
+  const pos = k.vertices;
+  const m = k.pose.elements;
+  for (let i = 0; i < contactAxes.length; i++) {
+    const n = contactAxes[i];
+    const x = n.x * m[0] + n.y * m[1] + n.z * m[2];
+    const y = n.x * m[4] + n.y * m[5] + n.z * m[6];
+    const z = n.x * m[8] + n.y * m[9] + n.z * m[10];
+    let lo = Infinity, hi = -Infinity;
+    for (let j = 0; j < pos.length; j += 3) {
+      const d = pos[j] * x + pos[j + 1] * y + pos[j + 2] * z;
+      lo = Math.min(lo, d);
+      hi = Math.max(hi, d);
+    }
+    k.lo[i] = lo;
+    k.hi[i] = hi;
+  }
+}
+
+function separateSlabs(a, b) {
+  const dx = b.x - a.x, dy = b.y + b.bob - a.y - a.bob, dz = b.z - a.z;
+  let best = Infinity, depth, axis;
+  for (let i = 0; i < contactAxes.length; i++) {
+    const n = contactAxes[i];
+    const d = dx * n.x + dy * n.y + dz * n.z;
+    const forward = a.hi[i] - b.lo[i] - d;
+    const backward = b.hi[i] - a.lo[i] + d;
+    if (forward <= 0 || backward <= 0) return 0;
+    // Prefer sliding apart to stacking when two flat pieces meet.
+    const score = Math.min(forward, backward) * (1 + 0.45 * Math.abs(n.y));
+    if (score < best) {
+      best = score;
+      depth = forward < backward ? forward : -backward;
+      axis = n;
+    }
+  }
+  // A small clearance prevents repeating the same contact on the next pass.
+  depth += Math.sign(depth) * 0.006;
+  const { x, y, z } = axis;
+  const share = b.mass / (a.mass + b.mass);
+  const approach = (a.vx - b.vx) * x + (a.vy - b.vy) * y + (a.vz - b.vz) * z;
+  const impulse = approach * depth > 0 ? approach : 0;
+  a.x -= x * depth * share;
+  a.y -= y * depth * share;
+  a.z -= z * depth * share;
+  b.x += x * depth * (1 - share);
+  b.y += y * depth * (1 - share);
+  b.z += z * depth * (1 - share);
+  a.vx -= x * impulse * share;
+  a.vy -= y * impulse * share;
+  a.vz -= z * impulse * share;
+  b.vx += x * impulse * (1 - share);
+  b.vy += y * impulse * (1 - share);
+  b.vz += z * impulse * (1 - share);
+  return Math.abs(depth);
+}
+
+// Solve across field boundaries before uploading the final transforms.
+function settleSlabs(slabs) {
+  for (let pass = 0; pass < 48; pass++) {
+    let correction = 0;
+    slabs.sort((a, b) => (a.x + a.lo[0]) - (b.x + b.lo[0]));
+    for (let i = 0; i < slabs.length; i++) {
+      const a = slabs[i];
+      for (let j = i + 1; j < slabs.length; j++) {
+        const b = slabs[j];
+        if (b.x + b.lo[0] >= a.x + a.hi[0]) break;
+        correction = Math.max(correction, separateSlabs(a, b));
+      }
+    }
+    for (const k of slabs) {
+      const excess = k.z + k.hi[1] - (WATERLINE_Z - 0.1);
+      if (excess > 0) {
+        k.z -= excess;
+        k.vz = Math.min(0, k.vz);
+        correction = Math.max(correction, excess);
+      }
+    }
+    if (correction < 0.01) break;
+  }
+  for (const k of slabs) {
+    k.pose.setPosition(k.x, k.y + k.bob, k.z);
+    k.batch.setMatrixAt(k.id, k.pose);
+  }
+}
+
 class PackIce {
   constructor(field, group, depth = PACK_DEPTH) {
     this.field = field;
@@ -828,19 +1095,15 @@ class PackIce {
     let start = 0;
     for (const [n, s] of field.seeds.entries()) {
       if (n % 8 === 0) yield;
-      const cx = s.poly.reduce((a, p) => a + p[0], 0) / s.poly.length;
-      const cz = s.poly.reduce((a, p) => a + p[1], 0) / s.poly.length;
-      const corners = s.poly.map(([x, z]) => [((Math.atan2(z - cz, x - cx) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2),
-        Math.hypot(x - cx, z - cz)]).sort((a, b) => a[0] - b[0]);
-      const reach = Math.max(...corners.map((c) => c[1]));
+      const { cx, cz, corners, reach } = plateOutline(s.poly);
       // The wider the floe, the thinner and flatter it lies.
       const thick = (0.6 + r() * 0.7) / (1 + Math.max(0, reach - 1.5) * 0.25);
       const far = packFar(cz);
       const block = iceBlock(r, {
         reach: polygonReach(corners), width: 2, depth: 2, top: PACK_TOP * thick, draft: PACK_DRAFT * thick, dome: 0.12,
-        bulge: 0, blunt: 9, rough: 0.3, topRough: 0.45, drifts: s.home ? 0 : Math.min(0.28, 0.06 + reach * 0.05),
+        bulge: 0, blunt: 9, rough: 0.13, topRough: 0.3, drifts: s.home ? 0 : Math.min(0.14, 0.035 + reach * 0.03),
         segments: Math.max(10, Math.min(84, Math.round((16 + reach * 18) / (1 + 6 * far)))),
-        capRows: s.home ? 6 : far < 0.5 ? (reach > 2 ? 5 : reach > 1 ? 3 : 1) : 1, cliffRows: 1, keelRows: 2,
+        capRows: s.home ? 6 : far < 0.5 ? (reach > 2 ? 5 : reach > 1 ? 3 : 1) : 1, cliffRows: 1, keelRows: far > 0 ? 2 : 3,
       });
       const geo = block.geometry;
       geo.translate(cx, 0, cz);
@@ -851,7 +1114,7 @@ class PackIce {
       geo.setAttribute('aPlate', new THREE.BufferAttribute(plate, 4));
       parts.push(geo);
       const indices = geo.index.count;
-      this.plates.push({ x: cx, z: cz, rad: reach, start, count: indices, broken: false,
+      this.plates.push({ x: cx, z: cz, rad: reach, poly: s.poly, thick, start, count: indices, broken: false,
         breakable: !s.home && Math.abs(cz) < reach + 1.1 });
       start += indices;
       if (s.home && field.home) {
@@ -870,8 +1133,24 @@ class PackIce {
     this.mesh.position.y = SURFACE_Y;
     this.mesh.receiveShadow = true;
     this.mesh.castShadow = true;
-    this.chunks = Array.from({ length: CHUNKS }, () => ({ active: false }));
-    this.chunkMesh = new THREE.InstancedMesh(shardGeometry, iceMat(), CHUNKS);
+    // Each breakable plate produces at most three unique slabs. Batch them so
+    // a long trail of floating pieces costs one draw per field.
+    const capacity = this.plates.filter((p) => p.breakable).length * 3;
+    if (capacity) {
+      // Six rings of 16 vertices plus two caps per iceBlock.
+      this.slabs = new THREE.BatchedMesh(capacity, capacity * 98, capacity * 576, iceMat());
+      this.slabs.castShadow = true;
+      this.slabs.frustumCulled = false;
+      this.slabs.visible = false;
+      group.add(this.slabs);
+    }
+    this.chunks = field.brash.map((b) => ({
+      ...b, y: SURFACE_Y, vx: 0, vy: 0, vz: 0, sx: 0, sz: 0, spinY: 0,
+      yaw: Math.random() * 6.3, rx: (Math.random() - 0.5) * 0.3, rz: (Math.random() - 0.5) * 0.3,
+      sx0: 0.7 + Math.random() * 0.6, sz0: 0.7 + Math.random() * 0.6, phase: Math.random() * 6.3,
+    }));
+    this.chunkMesh = new THREE.InstancedMesh(shardGeometry, iceMat(), this.chunks.length);
+    this.chunkMesh.count = 0;
     this.chunkMesh.frustumCulled = false;
     this.chunkMesh.castShadow = true;
     this.broken = 0;
@@ -882,27 +1161,9 @@ class PackIce {
     this.euler = new THREE.Euler();
     this.scaleV = new THREE.Vector3();
     this.posV = new THREE.Vector3();
-    this.idle = new THREE.Matrix4().makeScale(0, 0, 0);
-    for (let i = 0; i < CHUNKS; i++) this.chunkMesh.setMatrixAt(i, this.idle);
-    for (const b of field.brash) {
-      this.addChunk({ x: b.x, y: SURFACE_Y, z: b.z, vx: 0, vy: 0, vz: 0, sx: 0, sz: 0, size: b.size });
-    }
   }
 
-  // A free piece of ice. When every slot is taken, the piece farthest from the sub makes way.
-  addChunk(props) {
-    let chunk = this.chunks.find((k) => !k.active);
-    if (!chunk) {
-      const from = this.lastHullX ?? props.x;
-      chunk = this.chunks.reduce((far, k) => (Math.abs(k.x - from) > Math.abs(far.x - from) ? k : far));
-    }
-    Object.assign(chunk, {
-      active: true, yaw: Math.random() * 6.3, rx: (Math.random() - 0.5) * 0.3, rz: (Math.random() - 0.5) * 0.3,
-      sx0: 0.7 + Math.random() * 0.6, sz0: 0.7 + Math.random() * 0.6, spinY: 0, phase: Math.random() * 6.3,
-    }, props);
-  }
-
-  update(dt, t, hull, effects) {
+  update(dt, t, hull, effects, slabs) {
     packMaterial.userData.time.value = t;
     if (hull && Math.abs(hull.center.x - (this.field.start + this.field.end) / 2) > PACK_PIECE / 2 + 60) return;
     let crushing = false;
@@ -914,7 +1175,7 @@ class PackIce {
         for (const p of this.plates) {
           if (!p.breakable || p.broken || Math.abs(p.x - c.x) > e.hx + p.rad * 0.7) continue;
           // Only floes the hull actually reaches: the rounded top rises highest amidships.
-          const along = THREE.MathUtils.clamp((p.x - c.x) / e.hx, -1, 1);
+          const along = Math.max(0, Math.abs(p.x - c.x) - p.rad * 0.7) / e.hx;
           if (c.y + e.hy * Math.sqrt(1 - along * along) < SURFACE_Y - PACK_DRAFT) continue;
           this.shatter(p, hull, effects);
           crushing = true;
@@ -923,12 +1184,21 @@ class PackIce {
         if (crushing) hull.vel.multiplyScalar(Math.exp(-dt * 2.2));
       }
     }
-    if (hull) this.lastHullX = hull.center.x;
+    this.chunkMesh.count = this.field.brash.length;
     const m = this.matrix;
     const c = hull?.center;
     const e = hull?.extents;
     this.chunks.forEach((k, i) => {
-      if (!k.active) return;
+      const slab = k.id !== undefined;
+      // The crack opens at the hull first. Outer pieces hold briefly before peeling away.
+      if (slab && k.delay > 0) {
+        k.delay -= dt;
+        k.pose.identity();
+        k.bob = 0;
+        projectSlab(k);
+        slabs.push(k);
+        return;
+      }
       // The hull shoulders aside any piece it runs into, setting it spinning.
       if (hull && Math.abs(k.z) < 1.6 + k.size) {
         const dx = k.x - c.x;
@@ -937,13 +1207,17 @@ class PackIce {
         const along = Math.abs(dx) / reach;
         if (along < 1 && Math.abs(dy) < e.hy * Math.sqrt(1 - along * along) + k.size * 0.5) {
           const v = hull.vel;
-          // Pieces behind the sub are pushed farther back; pieces in front of it are pushed along ahead of the bow.
-          k.vx += (v.x * 0.9 - k.vx) * 0.5 + Math.sign(dx || 1) * 1.2 * dt * 30;
-          k.vz += ((k.z > 0 ? 0 : -(1 + Math.abs(v.x) * 0.25)) - k.vz) * 0.4;
-          k.vy = Math.max(k.vy, Math.max(0, v.y) * 0.6 + (k.y >= SURFACE_Y - 0.1 ? 0.6 : 0));
-          k.sx += (Math.random() - 0.5) * 4;
-          k.sz += (Math.random() - 0.5) * 4;
-          k.spinY += (Math.random() - 0.5) * 3;
+          // Roll away from the contact line instead of collecting on the bow.
+          const side = Math.sign(k.z || 1);
+          const push = 1 - Math.exp(-dt * 9);
+          k.vx += (v.x * 0.32 + Math.sign(dx) * 0.9 - k.vx) * push;
+          k.vz += (side * (2.1 + Math.abs(v.x) * 0.36) - k.vz) * push;
+          // A level bow can drive a piece under. A rising hull lifts it out.
+          const lift = v.y > 0.5 ? v.y * 0.45 : (dy < 0 ? -1.6 : 0.45);
+          k.vy += (lift - k.vy) * push;
+          k.sx += (side * 2.4 - k.sx) * push;
+          k.sz += (-Math.sign(dx) * 1.6 - k.sz) * push;
+          k.spinY += (side * v.x * 0.18 - k.spinY) * push;
         }
       }
       // Thrown clear of the water it falls back; afloat it bobs at the surface and drifts to a stop.
@@ -954,7 +1228,8 @@ class PackIce {
       k.vz *= drag;
       k.x += k.vx * dt;
       k.y += k.vy * dt;
-      k.z = THREE.MathUtils.clamp(k.z + k.vz * dt, this.depth[0] - 2, Math.min(this.depth[1] + 3, chunkFront(k.size)));
+      k.z += k.vz * dt;
+      if (!slab) k.z = THREE.MathUtils.clamp(k.z, this.depth[0] - 2, Math.min(this.depth[1] + 3, chunkFront(k.size)));
       // Afloat, a tipped piece rocks back flat.
       if (afloat) {
         k.sx += (-k.rx * 12 - k.sx * 3) * dt;
@@ -967,8 +1242,13 @@ class PackIce {
       const bob = afloat ? Math.sin(t * 1.3 + k.phase) * 0.03 : 0;
       this.euler.set(k.rx, k.yaw, k.rz);
       m.compose(this.posV.set(k.x, k.y + bob, k.z), this.quat.setFromEuler(this.euler),
-        this.scaleV.set(k.size * k.sx0, k.size, k.size * k.sz0));
-      this.chunkMesh.setMatrixAt(i, m);
+        slab ? this.scaleV.setScalar(1) : this.scaleV.set(k.size * k.sx0, k.size, k.size * k.sz0));
+      if (slab) {
+        k.pose.copy(m);
+        k.bob = bob;
+        projectSlab(k);
+        slabs.push(k);
+      } else this.chunkMesh.setMatrixAt(i, m);
     });
     this.chunkMesh.instanceMatrix.needsUpdate = true;
   }
@@ -982,19 +1262,32 @@ class PackIce {
     this.broken++;
     progress('ice');
     const v = hull.vel;
-    const pieces = Math.min(9, 2 + Math.round(p.rad * 3));
-    for (let k = 0; k < pieces; k++) {
-      const a = Math.random() * Math.PI * 2;
-      const d = Math.random() * p.rad * 0.7;
-      this.addChunk({
-        x: p.x + Math.cos(a) * d, y: SURFACE_Y, z: p.z + Math.sin(a) * d,
-        vx: v.x * 0.5 + (Math.random() - 0.5) * 2.5, vy: 1.2 + Math.random() * 2.2 + Math.max(0, v.y) * 0.4,
-        vz: p.z > 0 ? -Math.random() * 0.8 : -(0.8 + Math.random() * 2.2),
-        sx: (Math.random() - 0.5) * 8, sz: (Math.random() - 0.5) * 8,
-        size: (0.4 + Math.random() * 0.5) * Math.min(1.3, p.rad * 0.85),
+    const hitX = hull.center.x;
+    const lift = Math.min(3.5, Math.max(0, v.y) * 0.4 + Math.abs(v.x) * 0.12);
+    for (const poly of splitPlate(p, hitX)) {
+      const { cx, cz, corners, reach } = plateOutline(poly);
+      if (reach < 0.06) continue;
+      const { geometry } = iceBlock(Math.random, {
+        reach: polygonReach(corners), width: 2, depth: 2, top: PACK_TOP * p.thick, draft: PACK_DRAFT * p.thick,
+        dome: 0.08, bulge: 0, blunt: 9, rough: 0.08, topRough: 0.18,
+        segments: 16, capRows: 1, cliffRows: 1, keelRows: 2,
+      });
+      const id = this.slabs.addInstance(this.slabs.addGeometry(geometry));
+      geometry.dispose();
+      this.slabs.visible = true;
+      const side = Math.sign(cz - p.z || cz || 1);
+      const away = Math.sign(cx - hitX);
+      this.chunks.push({
+        id, x: cx, y: SURFACE_Y, z: cz, size: reach, mass: Math.max(0.06, reach * reach * p.thick),
+        vertices: geometry.attributes.position.array, batch: this.slabs, pose: new THREE.Matrix4(),
+        lo: new Float32Array(contactAxes.length), hi: new Float32Array(contactAxes.length),
+        delay: Math.min(0.13, Math.hypot(cx - hitX, cz) * 0.04),
+        yaw: 0, rx: 0, rz: 0, phase: Math.random() * 6.28,
+        vx: v.x * 0.24 + away * 0.8, vy: 0.65 + lift, vz: side * (1.3 + lift * 0.45),
+        sx: side * (2 + lift), sz: -away * (1 + lift), spinY: side * v.x * 0.16,
       });
     }
-    effects?.splash({ x: p.x, y: SURFACE_Y, z: p.z }, 0.6 + p.rad * 0.3);
+    effects?.splash({ x: p.x, y: SURFACE_Y, z: p.z }, 0.25 + lift * 0.15);
     const now = performance.now();
     if (now - this.lastCrack > 90) {
       this.lastCrack = now;
@@ -1206,6 +1499,7 @@ class Floe {
       p.rig.uHeadYaw.value = (1 - wits * 0.7) * Math.sin(t * p.look + p.lookPhase) * 0.7;
       p.speed = effort * 3.5;
       obj.position.addScaledVector(swimmerBack(p), -p.speed * dt);
+      obj.position.z = Math.max(obj.position.z, SWIM_LIMIT_Z);
       if (wits >= 1 && angle < 0.35 && p.turn.length() < 0.6) {
         p.state = 'swim';
         p.settle = 1;
@@ -1227,6 +1521,7 @@ class Floe {
       obj.position.addScaledVector(p.vel, dt);
       const was = p.settle > 0 ? this.qInv.copy(obj.quaternion) : null;
       steerSwimmer(obj, p, p.target, dt, p.cruise);
+      obj.position.z = Math.max(obj.position.z, SWIM_LIMIT_Z);
       // Fresh from righting itself, it eases the last of the way into its swimming pose.
       if (was) {
         p.settle = Math.max(0, p.settle - dt);
@@ -1265,13 +1560,21 @@ function dropIce(ice, scene) {
   ice.building = null;
   if (!ice.built) return;
   scene.remove(ice.built.group);
+  ice.built.wall.geometry.dispose();
+  const rays = ice.built.rays;
+  rays.material.uniforms.uMask.value.dispose();
+  rays.material.dispose();
+  rays.geometry.dispose();
+  for (const field of ice.built.fields) {
+    field.slabs?.dispose();
+    field.mesh.geometry.dispose();
+    field.chunkMesh.dispose();
+  }
   ice.built = null;
 }
 
 // Penguins diving and darting through the water under the southern ice.
 const SWIMMERS = 5;
-// They keep to the water behind the sub's lane.
-const SWIM_Z = [-22, -9];
 
 function makeSwimmers(scene) {
   return Array.from({ length: SWIMMERS }, () => {
@@ -1283,37 +1586,6 @@ function makeSwimmers(scene) {
     scene.add(holder);
     return holder;
   });
-}
-
-// Wind-driven snow blowing across the view above the water.
-const SNOW_COUNT = 1400;
-const SNOW_BOX = { x: 48, y: 26, z: 54 };
-
-function makeSnow(scene) {
-  const positions = new Float32Array(SNOW_COUNT * 3);
-  for (let i = 0; i < SNOW_COUNT; i++) {
-    positions[i * 3] = (Math.random() - 0.5) * SNOW_BOX.x * 2;
-    positions[i * 3 + 1] = SURFACE_Y + Math.random() * SNOW_BOX.y;
-    positions[i * 3 + 2] = -SNOW_BOX.z + Math.random() * (SNOW_BOX.z + 16);
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 32;
-  const g = canvas.getContext('2d');
-  const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
-  grad.addColorStop(0, 'rgba(255,255,255,1)');
-  grad.addColorStop(0.5, 'rgba(255,255,255,0.6)');
-  grad.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 32, 32);
-  const mat = new THREE.PointsMaterial({ size: 0.5, map: new THREE.CanvasTexture(canvas), transparent: true,
-    depthWrite: false, opacity: 0, color: '#ffffff', fog: false });
-  const snow = new THREE.Points(geo, mat);
-  snow.frustumCulled = false;
-  snow.renderOrder = 3;
-  scene.add(snow);
-  return snow;
 }
 
 // Tiny ice crystals hanging in the cold water, catching the light as they drift.
@@ -1357,7 +1629,6 @@ export class Polar {
   constructor(scene) {
     this.scene = scene;
     this.swimmers = makeSwimmers(scene);
-    this.snow = makeSnow(scene);
     this.crystals = makeCrystals(scene);
     // One of each kind of polar object, hidden: the loading screen's warm-up draws them so their shaders are ready
     // before the first pole scrolls into view.
@@ -1370,7 +1641,7 @@ export class Polar {
     sample.add(makeIgloo(), makeAnimal({ type: 'bear' }), makeAnimal({ type: 'penguin' }));
     sample.visible = false;
     scene.add(sample);
-    this.warmers = [sample, this.snow, this.crystals];
+    this.warmers = [sample, this.crystals];
     this.cold = 0;
     this.kind = null;
   }
@@ -1402,13 +1673,15 @@ export class Polar {
     for (const index of wanted) {
       const ice = layouts.get(index);
       if (!ice.built) continue;
+      ice.built.rays.material.uniforms.uTime.value = t;
       this.drift(ice, dt, hull);
       this.animate(ice, dt, t, cx, camera);
-      for (const pack of ice.built.fields) pack.update(dt, t, hull, effects);
+      const slabs = [];
+      for (const pack of ice.built.fields) pack.update(dt, t, hull, effects, slabs);
+      if (slabs.length) settleSlabs(slabs);
       for (const floe of ice.built.floes) floe.update(dt, t, hull, effects, camera);
     }
     this.updateSwimmers(dt, t, cx, cy, sub, effects, camera);
-    this.updateSnow(dt, cx, cy);
     this.updateCrystals(dt, t, cx, cy);
     if (sub && p.amount > 0.9) {
       progress(p.kind === 'north' ? 'north_pole' : 'south_pole');
@@ -1488,6 +1761,7 @@ export class Polar {
       }
       const effort = THREE.MathUtils.clamp(u.speed / 6.5, 0, 1);
       if (steerSwimmer(s, u, u.target, dt, 6.5) < 3 && !u.leaving) u.retarget = 0;
+      s.position.z = THREE.MathUtils.clamp(s.position.z, SWIM_LIMIT_Z, -2);
       s.position.y = THREE.MathUtils.clamp(s.position.y, floorY(s.position.x) + 2,
         Math.min(SURFACE_Y - 1, iceCeiling(s.position.x) - 1));
       if (!u.leaving && Math.abs(s.position.x - cx) > 60) s.position.x = cx - Math.sign(s.position.x - cx) * 55;
@@ -1513,25 +1787,6 @@ export class Polar {
       if (rel < -CRYSTAL_BOX.x) x += CRYSTAL_BOX.x * 2;
       else if (rel > CRYSTAL_BOX.x) x -= CRYSTAL_BOX.x * 2;
       pos.setXY(i, x, Math.min(y, top));
-    }
-    pos.needsUpdate = true;
-  }
-
-  updateSnow(dt, cx, cy) {
-    const mat = this.snow.material;
-    mat.opacity = 0.85 * THREE.MathUtils.smoothstep(this.cold, 0.3, 0.9);
-    this.snow.visible = mat.opacity > 0.01 && cy > SURFACE_Y - 30;
-    if (!this.snow.visible) return;
-    const pos = this.snow.geometry.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      let x = pos.getX(i) - dt * (9 + (i % 7));
-      let y = pos.getY(i) - dt * (2.5 + (i % 5) * 0.6);
-      const wobble = Math.sin(i * 1.7 + y * 0.6) * dt * 1.5;
-      if (y < SURFACE_Y) y += SNOW_BOX.y;
-      const rel = x - cx;
-      if (rel < -SNOW_BOX.x) x += SNOW_BOX.x * 2;
-      else if (rel > SNOW_BOX.x) x -= SNOW_BOX.x * 2;
-      pos.setXYZ(i, x, y, pos.getZ(i) + wobble);
     }
     pos.needsUpdate = true;
   }

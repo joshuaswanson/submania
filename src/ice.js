@@ -134,7 +134,8 @@ export function iceBlock(r, o) {
     rows.push({ scale: 1 + batter * (1 - y / Math.max(cliffTop, 0.01)), y, up: 0 });
   }
   for (let k = 1; k < keelRows; k++) {
-    const t = Math.pow(k / keelRows, 1.15);
+    // Thin plates need a bottom bevel close to the base or the fan forms a cone.
+    const t = blunt > 5 ? 1 - (1 - k / keelRows) ** 2 : Math.pow(k / keelRows, 1.15);
     const y = -draft * t;
     // Waves wear a notch in just below the waterline.
     const notch = 1 - 0.07 * Math.exp(-(((y + Math.min(0.35, draft * 0.15)) / Math.min(0.3, draft * 0.12)) ** 2));
@@ -351,7 +352,7 @@ let textures = null;
 
 // Ice that looks like ice, from photographed snow (Poly Haven, CC0): soft packed snow on whatever faces up,
 // wind-streaked snow on the walls, pale blue in the shaded hollows. Below the waterline it is clear glacial ice,
-// dimpled all over by melting. The overcast daylight comes down through it, so it
+// dimpled all over by melting. The filtered daylight comes down through it, so it
 // glows blue near the surface and thin ice glows from beneath, while the deep keels fade into dark blue.
 // Everything is worked out from the surface's own position and facing, so it needs no UVs and stays put on ice that
 // moves. `bob` makes each piece of a merged field of pack ice rock on the swell on its own; `snow` makes the whole
@@ -362,6 +363,7 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
     windAlbedo: iceTexture('snow_wind_albedo.webp'), windNormal: iceTexture('snow_wind_normal.webp'),
   };
   const mat = new THREE.MeshStandardMaterial({ name, roughness: 0.6, metalness: 0, envMapIntensity: 1 });
+  if (name === 'ice_cave') mat.defines = { ...mat.defines, ICE_CAVE: 1, FOG_CAP: '0.08' };
   const time = { value: 0 };
   mat.userData.time = time;
   mat.onBeforeCompile = (shader) => {
@@ -390,6 +392,8 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
         mat3 iceBasis = mat3( 1.0 );
         #ifdef USE_INSTANCING
           iceBasis = mat3( instanceMatrix );
+        #elif defined( USE_BATCHING )
+          iceBasis = mat3( batchingMatrix );
         #endif
         vAxisX = normalize( normalMatrix * ( iceBasis * vec3( 1.0, 0.0, 0.0 ) ) );
         vAxisY = normalize( normalMatrix * ( iceBasis * vec3( 0.0, 1.0, 0.0 ) ) );
@@ -398,6 +402,8 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
         vec4 iceWorld = vec4( transformed, 1.0 );
         #ifdef USE_INSTANCING
           iceWorld = instanceMatrix * iceWorld;
+        #elif defined( USE_BATCHING )
+          iceWorld = batchingMatrix * iceWorld;
         #endif
         vIceHeight = ( modelMatrix * iceWorld ).y - ${SURFACE_Y.toFixed(2)};`);
     shader.fragmentShader = shader.fragmentShader
@@ -436,19 +442,8 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
           vec2 bz = texture2D( uSoftNormal, big.xy ).rg * 2.0 - 1.0;
           vec3 fine = vec3( 0.0, dx.y, dx.x ) * w.x + vec3( dy.x, 0.0, dy.y ) * w.y + vec3( dz.x, dz.y, 0.0 ) * w.z;
           vec3 broad = vec3( 0.0, bx.y, bx.x ) * w.x + vec3( by.x, 0.0, by.y ) * w.y + vec3( bz.x, bz.y, 0.0 ) * w.z;
-          vec3 n = n0 + fine * mix( 0.04, 1.0, above ) + broad * mix( 0.7, 0.3, above );
-          // Melting dimples it with soft hollows of every size, drawn out a little up and down as the meltwater runs.
-          // The sampling is turned off the grid of the broad hollows, so the two never line up.
-          if ( above < 1.0 ) {
-            vec3 m = vec3( vIcePos.x * 0.8 + vIcePos.z * 0.6, vIcePos.y * 1.6, vIcePos.z * 0.8 - vIcePos.x * 0.6 ) * 0.22;
-            m += 0.35 * vec3( broad.y, broad.x + broad.z, broad.y );
-            vec2 mx = texture2D( uSoftNormal, m.zy ).rg * 2.0 - 1.0;
-            vec2 my = texture2D( uSoftNormal, m.xz * 0.6 ).rg * 2.0 - 1.0;
-            vec2 mz = texture2D( uSoftNormal, m.xy ).rg * 2.0 - 1.0;
-            vec3 dimples = vec3( 0.0, mx.y, mx.x ) * w.x + vec3( my.x, 0.0, my.y ) * w.y + vec3( mz.x, mz.y, 0.0 ) * w.z;
-            float fade = 1.0 - smoothstep( 0.1, 0.35, length( fwidth( m ) ) );
-            n += dimples * 0.45 * fade * ( 1.0 - above );
-          }
+          // Keep the large planes intact. Wind-carved snow has more relief than polished ice.
+          vec3 n = n0 + fine * mix( 0.075, 0.42, above ) + broad * mix( 0.25, 0.12, above );
           n = normalize( n );
           normal = normalize( n.x * vAxisX + n.y * vAxisY + n.z * vAxisZ );
           #ifdef DOUBLE_SIDED
@@ -458,19 +453,27 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
           float snowy = ${snow ? '1.0' : 'smoothstep( 0.5, 0.85, n0.y )'};
           float lum = smoothstep( 0.25, 0.95, albedo );
           // Shaded hollows and the ice of the walls pick up the blue of the ice beneath the snow.
-          vec3 wall = mix( vec3( 0.48, 0.66, 0.74 ), vec3( 0.8, 0.86, 0.9 ), lum );
+          vec3 wall = mix( vec3( 0.26, 0.57, 0.61 ), vec3( 0.56, 0.8, 0.82 ), lum );
           vec3 snowColor = mix( vec3( 0.66, 0.74, 0.8 ), vec3( 0.86, 0.9, 0.93 ), lum );
           // Kept below full white, so sunlit snow stays clear of the bloom threshold.
           vec3 top = mix( wall, snowColor, snowy ) * 0.7;
           float deep = clamp( -h / 24.0, 0.0, 1.0 );
           // Below the water there is no snow, only bare glassy ice: bright clear turquoise near the surface, deepening
           // slowly down the keel, with faint streaks of trapped bubbles.
-          vec3 under = mix( vec3( 0.4, 0.86, 0.9 ), vec3( 0.07, 0.36, 0.46 ), sqrt( deep ) );
-          under *= 0.9 + 0.2 * smoothstep( 0.55, 0.9, texture2D( uWindAlbedo, vIcePos.xy * 0.05 ).r );
+          // Compressed snow leaves pale, folded seams in the blue ice. Use local coordinates
+          // so the grain follows a loose piece as it rolls. Filter the seams in the distance.
+          vec2 plane = vec2( vIcePos.x + vIcePos.z * 0.43, vIcePos.y );
+          float warp = texture2D( uWindAlbedo, plane * vec2( 0.045, 0.075 ) ).r;
+          float layer = plane.y * 0.47 + 0.36 * sin( plane.x * 0.54 + plane.y * 0.28 )
+            + 0.24 * sin( plane.y * 0.92 - plane.x * 0.22 ) + 0.65 * warp + 0.04 * albedo;
+          float seam = 1.0 - smoothstep( 0.0, 0.055 + fwidth( layer ), abs( fract( layer ) - 0.5 ) );
+          seam *= ( 1.0 - smoothstep( 0.06, 0.25, fwidth( layer ) ) ) * smoothstep( 0.58, 0.91, warp );
+          vec3 under = mix( vec3( 0.32, 0.84, 0.83 ), vec3( 0.025, 0.32, 0.34 ), sqrt( deep ) );
+          under *= 0.78 + 0.35 * lum + 0.08 * sin( layer * 3.14 );
           // Faces turned up to the light from the surface glow; overhangs and undersides fall into shadow.
           under *= mix( 0.62, 1.1, smoothstep( -0.8, 0.7, n.y ) );
           diffuseColor.rgb = mix( under, top, above );
-          roughnessFactor = mix( 0.04, mix( 0.55, 0.9, snowy ), above );
+          roughnessFactor = mix( 0.24, mix( 0.55, 0.9, snowy ), above );
           // Light scattering through the ice: strongest at grazing angles and in the clear ice under the water.
           vec3 toEye = normalize( vViewPosition );
           float facing = min( abs( dot( normal, toEye ) ), 1.0 );
@@ -482,17 +485,27 @@ export function iceMaterial({ name = 'ice', bob = false, snow = false } = {}) {
           // few strides down. Thin ice lets it all the way through, so the undersides of floes glow.
           float through = exp( min( h, 0.0 ) / 4.5 ) * ( 1.0 - above );
           iceGlow += vec3( 0.06, 0.38, 0.46 ) * through * ( 0.6 + 0.4 * rim );
-          iceGlow += vec3( 0.12, 0.4, 0.46 ) * through * through * smoothstep( 0.2, -0.8, n.y );
+          iceGlow += vec3( 0.12, 0.4, 0.46 ) * through * through * ( 1.0 - smoothstep( -0.8, 0.2, n.y ) );
+          iceGlow *= mix( vec3( 0.86, 0.94, 0.86 ), vec3( 0.29, 0.49, 0.42 ), deep );
+          iceGlow += vec3( 0.14, 0.45, 0.52 ) * seam * ( 1.0 - above ) * ( 0.13 + 0.32 * through );
           // Below the water the bare ice is glass: looked into face on it shows its deep clear blue-green, and toward
           // its edges it mirrors the bright water and the light above, with sharp glints off every smooth hollow.
           vec3 mirror = ( vec4( reflect( -toEye, normal ), 0.0 ) * viewMatrix ).xyz;
           float fresnel = 0.06 + 0.94 * pow( rim, 4.0 );
-          // The overcast lights the water from everywhere above, so reflections are soft, with no hard glare.
+          // Scattered light from the surface gives a soft reflection alongside the sun glint.
           vec3 sky = mix( vec3( 0.01, 0.09, 0.12 ), vec3( 0.32, 0.62, 0.68 ), smoothstep( -0.3, 0.9, mirror.y ) );
-          float glint = pow( max( mirror.y, 0.0 ), 24.0 ) * 0.45;
+          float glint = pow( max( mirror.y, 0.0 ), 16.0 ) * 0.14;
           float glassy = ( 1.0 - above ) * ( 1.0 - deep * 0.75 );
           iceGlow += ( sky * fresnel + glint ) * glassy;
           diffuseColor.rgb *= mix( 1.0, 0.55 + 0.45 * rim, glassy );
+          #ifdef ICE_CAVE
+            // Less daylight reaches the recessed folds behind the brighter arch.
+            vec3 shade = mix( vec3( 1.0 ), vec3( 0.22, 0.46, 0.46 ), smoothstep( 18.0, 38.0, -vIcePos.z ) );
+            roughnessFactor = 0.48;
+            float shelter = 1.0 - 0.32 * through;
+            diffuseColor.rgb *= shade * shelter;
+            iceGlow *= shade * shelter;
+          #endif
         }`)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += iceGlow;');
   };

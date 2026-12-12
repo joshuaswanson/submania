@@ -23,7 +23,7 @@ export function darkness(y) {
 
 const stops = ['#05304f', '#0a5c94', '#1a9bdb', '#6fe6ff'].map((hex) => new THREE.Color(hex));
 const deep = ['#000102', '#02050b', '#060410'].map((hex) => new THREE.Color(hex));
-// Polar water under the blizzard's overcast and a lid of ice: turquoise glowing just under the ice, deepening quickly
+// Polar water beneath the sunlit pack: turquoise glowing just under the ice, deepening quickly
 // to dark blue-green below.
 const icy = ['#021317', '#053d45', '#0a6f78', '#3db9bf'].map((hex) => new THREE.Color(hex));
 const glsl = (c) => `vec3(${c.r.toFixed(4)}, ${c.g.toFixed(4)}, ${c.b.toFixed(4)})`;

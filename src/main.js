@@ -21,6 +21,7 @@ import { Game } from './game.js';
 import { Hud } from './hud.js';
 import { t } from './i18n.js';
 import { Net } from './net.js';
+import { poleCenter } from './polar.js';
 import { Player } from './player.js';
 import {
   CAMERA_FOV, CAMERA_Z, SHADOW_FAR, SHADOW_NEAR, SHADOW_SPAN, SURFACE_Y, installLightSkips, installWaterFog,
@@ -105,9 +106,8 @@ const under = new THREE.DirectionalLight('#3fb8c8', 0.6);
 under.position.set(0, -10, 6);
 scene.add(under);
 const SUNLIGHT = [[hemi, 1.25], [sun, 2.1], [overhead, 0.6], [rim, 2.2], [under, 0.6]];
-// How much of each light the polar blizzard takes away. The overcast scatters daylight evenly, so the direct sun goes
-// almost entirely and the light from the sky as a whole goes least.
-const OVERCAST = new Map([[hemi, 0.25], [sun, 0.85], [overhead, 0.55], [rim, 0.5], [under, 0.35]]);
+// Keep the snow sunlit above water. Direct light falls off faster under the pack.
+const ICE_FILTER = new Map([[hemi, 0.18], [sun, 0.72], [overhead, 0.36], [rim, 0.34], [under, 0.2]]);
 
 // Under the polar ice the light comes through turquoise: pale from the ice overhead, blue-green from the water around.
 const ICY_SKY = new THREE.Color('#d6f2f6');
@@ -115,12 +115,17 @@ const ICY_GROUND = new THREE.Color('#0b4a4c');
 const ICY_RIM = new THREE.Color('#78e6e0');
 const ICY_UNDER = new THREE.Color('#2cb4b2');
 function lightForDepth(dark, cold) {
-  for (const [light, base] of SUNLIGHT) light.intensity = base * (1 - dark * 0.975) * (1 - OVERCAST.get(light) * cold);
+  // Expose for the bright pack when the horizon comes into view. Recover the
+  // underwater exposure gradually so the cave light stays visible on descent.
+  const surface = cold * (1 - THREE.MathUtils.smoothstep(SURFACE_Y - camera.position.y, 0, 9));
+  renderer.toneMappingExposure = 1 - 0.32 * surface;
+  const cover = cold - 0.54 * surface;
+  for (const [light, base] of SUNLIGHT) light.intensity = base * (1 - dark * 0.975) * (1 - ICE_FILTER.get(light) * cover);
   hemi.color.set('#9fe2ff').lerp(ICY_SKY, cold);
   hemi.groundColor.set('#163f4a').lerp(ICY_GROUND, cold);
   under.color.set('#3fb8c8').lerp(ICY_UNDER, cold);
   rim.color.set('#7fdcff').lerp(ICY_RIM, cold).lerp(new THREE.Color('#7a5cff'), dark);
-  scene.environmentIntensity = 0.7 * (1 - dark * 0.97) * (1 - 0.4 * cold);
+  scene.environmentIntensity = 0.7 * (1 - dark * 0.97) * (1 - 0.4 * cover);
   overhead.shadow.intensity = 1 - THREE.MathUtils.smoothstep(dark, 0, 0.5);
 }
 
@@ -425,7 +430,16 @@ async function boot() {
   state = 'title';
   hud.showTitle();
   const params = new URLSearchParams(location.search);
-  if (params.has('autostart')) startGame();
+  const pole = params.get('pole');
+  if (import.meta.env.DEV && (pole === 'north' || pole === 'south') && !params.has('join')) {
+    // Start a local playtest below the pack, before the first wave.
+    const x = poleCenter(pole);
+    startGame();
+    game.intro = null;
+    player.group.visible = true;
+    player.group.position.set(x, 6, 0);
+    game.cam.set(x, 6);
+  } else if (params.has('autostart')) startGame();
   // An invite link drops straight into the host's game.
   const invite = params.get('join');
   if (invite && /^[a-z]{4}$/i.test(invite)) {
